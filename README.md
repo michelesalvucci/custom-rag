@@ -1,23 +1,14 @@
-# Custom RAG
+# pulse_RAG
 
-This project implements a Retrieval-Augmented Generation (RAG) system for an R&D initiative within my organization. It enables semantic search and question-answering over proprietary documentation, with all sensitive client information anonymized to protect confidentiality.
+This project creates and queries a RAG (Retrieval-Augmented Generation) index using LangChain, FAISS, and the GitHub Copilot SDK.
 
 ## Key Points
-- Semantic search uses embeddings from OpenAI's `text-embedding-3-small` model
-- LLM responses powered by OpenAI chat models (default: `gpt-4o-mini`)
+- Semantic search uses local Sentence Transformers embeddings (`all-MiniLM-L6-v2`, ONNX Runtime, INT8 quantized) defined in `embeddings_onnx.py` (override with `EMBEDDING_MODEL` / `EMBEDDING_ONNX_FILE`). Indexes created with a different embedding model must be rebuilt.
+- LLM responses powered by the GitHub Copilot SDK (default model: `auto`)
 - Vector storage uses a local FAISS index (`faiss_index/`)
-- Requires an OpenAI API key to function
 
 ## Quick Start
 
-### Prerequisites
-1. Obtain an OpenAI API key from [OpenAI Platform](https://platform.openai.com/api-keys)
-2. Set the API key as an environment variable:
-   ```bash
-   export OPENAI_API_KEY='your-api-key-here'
-   ```
-   
-   **Tip**: Add this to your `~/.bashrc` or `~/.zshrc` to persist across sessions
 
 ### Installation
 1. Create and activate the virtual environment:
@@ -34,12 +25,12 @@ This project implements a Retrieval-Augmented Generation (RAG) system for an R&D
 ### Create and Query the Index
 1. Create the index (from one or more files/directories):
    ```bash
-   python3 create_index_lang_chain.py project_docs/
+   python3 create_index_lang_chain.py pulse_docs/
    ```
 
    Multiple sources and custom output path:
    ```bash
-   python3 create_index_lang_chain.py project_docs/ samples/auth-example -o faiss_index
+   python3 create_index_lang_chain.py pulse_docs/ samples/auth-example -o faiss_index
    ```
    
 2. Query the index (single question):
@@ -60,26 +51,19 @@ This project implements a Retrieval-Augmented Generation (RAG) system for an R&D
 ## Configuration
 - Adjust model settings in `create_index_lang_chain.py` and `query_index_lang_chain.py`:
   - Change embedding model (e.g., `text-embedding-3-large`)
-   - Change LLM model with `--model` (e.g., `gpt-4.1`, `gpt-4o-mini`)
+   - Change LLM model with `--model` (any Copilot model id, e.g. `auto`, `claude-haiku-4.5`)
    - Adjust retrieval depth with `-k/--top-k`
-   - Adjust generation behavior with `--temperature`
 
 Useful query options:
 ```bash
-python3 query_index_lang_chain.py -i faiss_index -k 5 --model gpt-4.1 --temperature 0.0 "your question"
+python3 query_index_lang_chain.py -i faiss_index -k 5 --model claude-haiku-4.5
 ```
 
-### Temperature (`--temperature`)
-`temperature` controls the level of variability (randomness) in the model's response generation:
-- `0.0`: more deterministic and consistent output (preferred for technical/documentation Q&A)
-- `0.2 - 0.5`: balance between accuracy and flexibility
-- `> 0.7`: more creative and less predictable output
+### Authentication
+The LLM is accessed through the GitHub Copilot SDK (`microsoft-copilot-sdk`), which uses your local GitHub Copilot login. The SDK downloads its runtime on first use. Available models can be listed with `CopilotClient(mode="coding-agent").list_models()`.
 
-In practice, it does not change document retrieval from the vector index, but only **how** the model formulates the final response based on the retrieved context.
 
 ## How does it work
-
-![michele-salvucci-langchain-rag-diagram.png](michele-salvucci-langchain-rag-diagram.png)
 
 ### Document Loading
 Documents are loaded from files or folders using LangChain loaders:
@@ -130,12 +114,12 @@ When a section is further split into character chunks, each chunk keeps the same
 
 This allows retrieval logic to link a subsection back to its father section (via `parent_section_id`) and to group sibling chunks by section (`section_id`).
 
-### Embedding (OpenAI)
+### Embedding
 Embedding is the transformation of text or code into numerical vectors that represent semantic meaning. Each chunk is converted into a high-dimensional vector space where semantically similar content clusters together.
 
 **Example:** "AuthService handles login" → [0.021, -0.44, 0.98, ...]
 
-**Implementation:** OpenAI Embedding API (`text-embedding-3-small` model in this project)
+**Implementation:** Sentence Transformers `all-MiniLM-L6-v2` on ONNX Runtime with INT8 quantized weights (local, no API calls)
 
 ### Vector Index (FAISS via LangChain)
 A Vector Index is an optimized data structure that stores embeddings and enables rapid similarity searches. It is not an AI system but rather an efficient indexing mechanism for quick retrieval.
@@ -153,13 +137,24 @@ vectorstore.save_local("faiss_index")
 Semantic retrieval finds the most semantically similar chunks to a given query, rather than relying on keyword matching. It works even when query uses different terminology than source code.
 
 **Process:**
-1. Convert user query to embedding using OpenAI
+1. Convert user query to embedding using the local ONNX embedding model
 2. Compare query embedding against indexed embeddings
 3. Return top-K most similar chunks
 
 **Implementation:** FAISS retriever with configurable top-K (`--top-k`, default `3`).
 ```python
 retriever = vectorstore.as_retriever(search_kwargs={"k": top_k})
+```
+
+### BM25 Re-ranking
+Retrieval is a two-step process (implemented in `bm25_rerank_retriever.py`):
+1. **Dense** retrieval: FAISS returns `--candidates` chunks (default `30`)
+2. **BM25 re-ranking** (`rank_bm25`, code-aware tokenizer that also splits camelCase identifiers): candidates are re-ordered by BM25 score and the best `--top-k` chunks (default `6`) are passed to the LLM; the score is stored in `metadata["bm25_score"]`
+
+The BM25 statistics are rebuilt at startup from the FAISS docstore, so existing indexes keep working. Use `--no-rerank` for plain FAISS retrieval.
+
+```python
+retriever = build_bm25_rerank_retriever(vectorstore, top_k=top_k, candidates_k=30)
 ```
 
 ### Conversation Memory
@@ -177,9 +172,9 @@ You: che microservizio è?
 Assistant: Si trova nel microservizio "outlets".
 ```
 
-### Language Model (OpenAI)
+### Language Model (GitHub Copilot SDK)
 The final component: a generative language model that synthesizes retrieved chunks into coherent, natural language responses. The LLM reads contextual chunks and generates explanations, reasoning, and answers.
 
 It synthesizes and explains retrieved information, provides natural language responses to user queries and applies reasoning across multiple chunks.
 
-**Implementation:** `ChatOpenAI` with configurable `--model` and `--temperature`.
+**Implementation:** `ChatCopilot` (in `copilot_chat_model.py`), a LangChain chat model wrapping the Copilot SDK, with configurable `--model`.

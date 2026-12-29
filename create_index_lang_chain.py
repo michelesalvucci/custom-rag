@@ -1,5 +1,4 @@
-from langchain_openai import OpenAI
-from langchain_openai.embeddings import OpenAIEmbeddings
+from embeddings_onnx import get_embeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter, MarkdownHeaderTextSplitter
 from langchain_community.vectorstores import FAISS
 from langchain_community.document_loaders import DirectoryLoader, TextLoader
@@ -22,18 +21,16 @@ def _stable_id(source: str, path_parts: list[str]) -> str:
 
 def create_index(sources, index_path: str = "faiss_index"):
   """
-  Create a FAISS index from documents using LangChain and OpenAI.
+  Create a FAISS index from documents using LangChain and local
+  Sentence Transformers embeddings (ONNX INT8).
   
   Args:
     sources: List of file paths or directories to index
     index_path: Path to save the FAISS index
   """
   
-  # Initialize OpenAI embeddings
-  embeddings = OpenAIEmbeddings(
-    model="text-embedding-3-small",
-    api_key=os.getenv("OPENAI_API_KEY")
-  )
+  # Local Sentence Transformers embeddings (ONNX Runtime, INT8 quantized)
+  embeddings = get_embeddings()
   
   # Load documents from sources
   all_documents = []
@@ -43,13 +40,13 @@ def create_index(sources, index_path: str = "faiss_index"):
     
     if source_path.is_dir():
       # Load all files from directory
-      loader = DirectoryLoader(str(source_path), glob="**/*", loader_cls=TextLoader, show_progress=True)
+      loader = DirectoryLoader(str(source_path), glob="**/*", loader_cls=TextLoader, loader_kwargs={"encoding": "utf-8"}, show_progress=True)
       documents = loader.load()
       all_documents.extend(documents)
       print(f"Loaded {len(documents)} documents from directory: {source}")
     elif source_path.is_file():
       # Load single file
-      loader = TextLoader(str(source_path))
+      loader = TextLoader(str(source_path), encoding="utf-8")
       documents = loader.load()
       all_documents.extend(documents)
       print(f"Loaded file: {source}")
@@ -135,7 +132,7 @@ def create_index(sources, index_path: str = "faiss_index"):
 
 if __name__ == "__main__":
   parser = argparse.ArgumentParser(
-    description="Create a FAISS index from documents using LangChain and OpenAI",
+    description="Create a FAISS index from documents using LangChain and Sentence Transformers (ONNX INT8)",
     formatter_class=argparse.RawDescriptionHelpFormatter,
     epilog="""
 Examples:
@@ -152,7 +149,7 @@ Examples:
   python create_index_lang_chain.py file1.md file2.md -o my_custom_index
   
   # Mix files and directories
-  python create_index_lang_chain.py ./project_docs/ ./samples/auth-example
+  python create_index_lang_chain.py ./pulse_docs/ ./samples/auth-example
     """
   )
   
